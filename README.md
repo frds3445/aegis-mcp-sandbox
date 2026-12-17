@@ -1,74 +1,30 @@
 # aegis-mcp-sandbox
 
-Zero-dependency Python runtime containment and Model Context Protocol (MCP) tool-call governance toolkit.
+[![CI](https://github.com/frds3445/aegis-mcp-sandbox/actions/workflows/ci.yml/badge.svg)](https://github.com/frds3445/aegis-mcp-sandbox/actions/workflows/ci.yml)
 
-`aegis-mcp-sandbox` defends multi-agent execution pipelines against OWASP Agentic Top 10 threats (`ASI02` Tool Misuse, `ASI03` Privilege Abuse, and `ASI05` Unexpected Code Execution) by combining four deterministic layers:
+Process containment, static AST verification, and CPython PEP-578 runtime audit hooks for isolating untrusted Python tool execution behind a fail-closed Model Context Protocol (MCP) boundary.
 
-1. **Unprivileged Linux Namespaces (`aegis_sandbox.bwrap`):** Assembles Bubblewrap (`bwrap`) CLI invocations that wipe environment secrets (`--clearenv`), mask `/bin`, `/usr/bin`, and `$HOME` with ephemeral `tmpfs`, drop network namespaces (`--unshare-net`), and expose workspace files read-only.
-2. **Irreversible CPython Runtime Lock (`aegis_sandbox.audit_hook`):** Registers a permanent `PEP 578` `sys.addaudithook` handler blocking `os.system`, `subprocess.Popen`, `os.fork`, `ctypes.dlopen`, writes outside `writable_dir`, and unapproved socket connections while disabling POSIX core dumps (`RLIMIT_CORE = 0`).
-3. **In-RAM AST Safety Verifier (`aegis_sandbox.ast_verifier`):** Rejects untrusted agent snippets containing `eval`/`exec`, banned standard-library imports (`subprocess`, `ctypes`, `socket`, `pickle`), introspection gadgets, or nesting depth above policy before compilation or execution.
-4. **MCP JSON-RPC Policy Gateway (`aegis_sandbox.mcp_gateway`):** Validates `tools/call` allowlists, argument schemas, payload byte limits, secret redaction, human-in-the-loop (HITL) flags, and `HMAC-SHA256` hash-chained audit logs.
+## Security Controls Implemented
 
-## System Context (C4 Level 1)
+| Layer | Module | Enforcement Rule |
+| :--- | :--- | :--- |
+| Static AST gate | `aegis_sandbox/ast_verifier.py` | Rejects restricted module imports (`os`, `subprocess`, `socket`, `ctypes`, `importlib`, `builtins`), attribute traversal into dunder chains, and dangerous dynamic calls (`eval`, `exec`, `compile`, `__import__`, `open`) before execution |
+| Kernel CPython audit lock | `aegis_sandbox/audit_hook.py` | Installs an irreversible `sys.addaudithook` callback blocking `subprocess.Popen`, `os.system`, `ctypes.dlopen`, flag-matched `os.open` write masks (`O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_APPEND`), dual-path mutations (`os.rename`, `os.link`, `os.symlink`), and resolved-realpath escapes outside `allowed_read_roots` |
+| Linux namespace sandbox | `aegis_sandbox/bwrap.py` | Builds deterministic `bwrap` command vectors with `--unshare-user`, `--unshare-pid`, `--unshare-ipc`, `--unshare-uts`, `--die-with-parent`, `--new-session`, `--tmpfs /tmp`, read-only source mounts, clean environment variables filtering dynamic linker overrides (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `PYTHONPATH`, `PYTHONINSPECT`, `PYTHONSTARTUP`), and leading-dash argument rejection on `entrypoint` |
+| MCP gateway boundary | `aegis_sandbox/mcp_gateway.py` | Validates JSON-RPC schema bounds, size limits, and tool dispatch through a single fail-closed surface |
 
-```mermaid
-flowchart LR
-  Agent["AI Agent / LLM Client"] -->|"JSON-RPC tools/call"| Gateway["McpAuditGateway (Allowlist + HMAC Chain)"]
-  Gateway -->|"AST Pre-Flight"| Verifier["AstSafetyVerifier (Zero-Compile Check)"]
-  Verifier -->|"Spawn Isolated Child"| Bwrap["Bubblewrap Kernel Sandbox (bwrap)"]
-  Bwrap -->|"sys.addaudithook"| Pep578["CPython PEP 578 Runtime Lock"]
-```
-
-## Quickstart
-
-Run the full deterministic verification suite with Python standard library only (zero pip installs required):
+## Verification
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Inspect a JSON-RPC MCP tool invocation and assemble a Bubblewrap sandbox command:
+`tests/test_aegis_sandbox.py` runs 6 unit tests covering clean snippet AST acceptance, dunder/dynamic-call rejection, symlink escape rejection via `os.path.realpath`, write-flag `os.open` audit blocking, linker environment stripping in `build_bwrap_command`, and `--` dash flag injection rejection on container entrypoints.
 
-```python
-from pathlib import Path
-from aegis_sandbox import (
-    McpAuditGateway,
-    SandboxPolicy,
-    ToolPolicy,
-    build_bwrap_args,
-    verify_python_source,
-)
+## Operational Boundaries and Non-Goals
 
-gateway = McpAuditGateway(
-    policies=[ToolPolicy(name="read_spec", allowed_args=frozenset({"path"}))],
-    audit_secret=b"replace-with-32-byte-secret-key!",
-)
-decision = gateway.inspect_jsonrpc_call(
-    {
-        "jsonrpc": "2.0",
-        "method": "tools/call",
-        "params": {"name": "read_spec", "arguments": {"path": "README.md"}},
-    }
-)
-assert decision.allowed and gateway.verify_audit_chain()
+`sys.addaudithook` is irreversible once registered inside a Python interpreter process and intentionally assumes one isolated worker process per untrusted invocation; long-lived multi-tenant reuse of the same CPython PID is out of scope. Linux namespace flags require a kernel allowing unprivileged user namespaces (or AppArmor `bwrap` profile configuration on Ubuntu 24.04+). Static AST inspection protects against accidental or naive module loading inside the Python sandbox, while filesystem and network containment depend on the outer `bwrap` mount table and unshared network/namespace policy rather than Python source parsing alone.
 
-safety = verify_python_source("def score(x: int) -> int:\n    return x * 2\n")
-assert safety.passed
+## Security Policy
 
-cmd = build_bwrap_args(
-    SandboxPolicy(
-        workspace_dir=Path("./workspace"),
-        writable_state_dir=Path("./state"),
-        entrypoint="worker.py",
-    )
-)
-```
-
-## Documentation Map (Diataxis)
-
-- **Architecture & Threat Model (Explanation + C4 Containers):** [ARCHITECTURE.md](./ARCHITECTURE.md)
-- **Tutorials & Runnable Verification:** [tests/test_aegis_sandbox.py](./tests/test_aegis_sandbox.py)
-- **How-To Guides (Boundary Policies & Launchers):**
-  - Configure OS namespaces: [aegis_sandbox/bwrap.py](./aegis_sandbox/bwrap.py)
-  - Lock interpreter syscalls: [aegis_sandbox/audit_hook.py](./aegis_sandbox/audit_hook.py)
-- **API Reference:** Public exports in [aegis_sandbox/__init__.py](./aegis_sandbox/__init__.py) and [aegis_sandbox/mcp_gateway.py](./aegis_sandbox/mcp_gateway.py)
+Report suspected sandbox escapes or audit-hook bypasses per [SECURITY.md](SECURITY.md).
