@@ -41,6 +41,9 @@ FILESYSTEM_MUTATION_EVENTS: FrozenSet[str] = frozenset(
 )
 
 _WRITE_OPEN_CHARS: FrozenSet[str] = frozenset({"w", "a", "x", "+"})
+_WRITE_OS_FLAGS: int = (
+    os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+)
 _LOCK_INSTALLED = False
 
 
@@ -66,22 +69,34 @@ class AuditEventContext:
 
 
 def _is_path_within_writable(target_path: Any, allowed_prefix: str) -> bool:
-    """Return True when target_path resolves strictly inside allowed_prefix."""
+    """Resolve symlinks with realpath so links inside writable_dir cannot escape confinement."""
     if not isinstance(target_path, (str, os.PathLike)):
+        return False
+    canonical_prefix = os.path.realpath(allowed_prefix)
+    resolved = os.path.realpath(os.fspath(target_path))
+    if resolved == canonical_prefix:
         return True
-    resolved = os.path.abspath(os.fspath(target_path))
-    if resolved in {"/dev/urandom", allowed_prefix}:
-        return True
-    prefix_slash = allowed_prefix.rstrip(os.sep) + os.sep
+    prefix_slash = canonical_prefix.rstrip(os.sep) + os.sep
     return resolved.startswith(prefix_slash)
 
 
-def _check_open_event(args: Tuple[Any, ...], allowed_prefix: str) -> None:
-    """Block file writes outside the designated writable state directory."""
+def _is_write_open_request(args: Tuple[Any, ...]) -> bool:
+    """Detect write intent across high-level mode strings and low-level os.open bitmasks."""
     if len(args) < 2:
-        return
-    mode_chars = set(str(args[1] or "r"))
-    if mode_chars.isdisjoint(_WRITE_OPEN_CHARS):
+        return False
+    mode_arg = args[1]
+    if isinstance(mode_arg, str) and not set(mode_arg).isdisjoint(_WRITE_OPEN_CHARS):
+        return True
+    return (
+        len(args) >= 3
+        and isinstance(args[2], int)
+        and bool(args[2] & _WRITE_OS_FLAGS)
+    )
+
+
+def _check_open_event(args: Tuple[Any, ...], allowed_prefix: str) -> None:
+    """Block file writes outside writable_dir, including os.open bitmasks and raw fds."""
+    if not _is_write_open_request(args):
         return
     if not _is_path_within_writable(args[0], allowed_prefix):
         raise PermissionError(f"PEP-578 write policy denied path: {args[0]}")
@@ -95,9 +110,7 @@ def _check_socket_event(
     if len(args) < 2:
         return
     address = args[1]
-    if not isinstance(address, tuple):
-        return
-    if len(address) < 2:
+    if not isinstance(address, tuple) or len(address) < 2:
         return
     target = (str(address[0]), int(address[1]))
     if target not in allowed_targets:
@@ -107,16 +120,21 @@ def _check_socket_event(
 
 
 def _check_mutation_event(args: Tuple[Any, ...], allowed_prefix: str) -> None:
-    """Block unlink, rename, chmod, and rmtree calls outside writable_dir."""
-    if args and not _is_path_within_writable(args[0], allowed_prefix):
-        raise PermissionError(f"PEP-578 mutation policy denied target: {args[0]}")
+    """Check source and destination paths on unlink, rename, symlink, link, and chmod calls."""
+    if not args:
+        return
+    for operand in args[:2]:
+        if isinstance(operand, (str, os.PathLike)) and not _is_path_within_writable(
+            operand, allowed_prefix
+        ):
+            raise PermissionError(f"PEP-578 mutation policy denied target: {operand}")
 
 
 class AuditPolicyEvaluator:
     """Stateful PEP 578 callback enforcing process, file, and socket boundaries."""
 
     def __init__(self, config: RuntimeLockConfig) -> None:
-        self._allowed_prefix = os.path.abspath(os.fspath(config.writable_dir))
+        self._allowed_prefix = os.path.realpath(os.fspath(config.writable_dir))
         self._allowed_targets = config.allowed_socket_targets
 
     def __call__(self, event: str, args: Tuple[Any, ...]) -> None:

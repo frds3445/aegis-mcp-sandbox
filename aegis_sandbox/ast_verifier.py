@@ -21,6 +21,11 @@ BANNED_IMPORTS: FrozenSet[str] = frozenset(
         "http",
         "urllib",
         "importlib",
+        "os",
+        "sys",
+        "builtins",
+        "shutil",
+        "inspect",
     }
 )
 
@@ -31,6 +36,13 @@ BANNED_CALL_NAMES: FrozenSet[str] = frozenset(
         "compile",
         "__import__",
         "breakpoint",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "open",
     }
 )
 

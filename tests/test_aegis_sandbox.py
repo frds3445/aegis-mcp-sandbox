@@ -1,6 +1,8 @@
 """Unit tests for Bubblewrap CLI assembly, PEP 578 policy logic, AST safety, and MCP gateway."""
 
+import os
 from pathlib import Path
+import tempfile
 import unittest
 
 from aegis_sandbox.ast_verifier import verify_python_source
@@ -67,12 +69,70 @@ class AegisSandboxTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             evaluate_audit_event(ctx_egress_blocked)
 
+    def test_bwrap_rejects_dangerous_env_overrides_and_flag_injection(self) -> None:
+        bad_env = SandboxPolicy(
+            workspace_dir=Path("/tmp/work"),
+            writable_state_dir=Path("/tmp/state"),
+            entrypoint="runner.py",
+            extra_env=(("LD_PRELOAD", "/tmp/evil.so"),),
+        )
+        with self.assertRaises(ValueError):
+            build_bwrap_args(bad_env)
+
+        bad_entry = SandboxPolicy(
+            workspace_dir=Path("/tmp/work"),
+            writable_state_dir=Path("/tmp/state"),
+            entrypoint="-c",
+        )
+        with self.assertRaises(ValueError):
+            build_bwrap_args(bad_entry)
+
+    def test_pep578_blocks_symlink_escape_os_open_bitmask_and_rename_dest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_root:
+            root = Path(tmp_root)
+            allowed = root / "state"
+            outside = root / "outside"
+            allowed.mkdir()
+            outside.mkdir()
+            link_path = allowed / "escape_link"
+            link_path.symlink_to(outside / "pwned.txt")
+
+            ctx_symlink = AuditEventContext(
+                event="open",
+                args=(str(link_path), "w", 0),
+                allowed_prefix=str(allowed),
+                allowed_targets=frozenset(),
+            )
+            with self.assertRaises(PermissionError):
+                evaluate_audit_event(ctx_symlink)
+
+            ctx_os_open = AuditEventContext(
+                event="open",
+                args=(str(outside / "raw.txt"), None, os.O_WRONLY | os.O_CREAT),
+                allowed_prefix=str(allowed),
+                allowed_targets=frozenset(),
+            )
+            with self.assertRaises(PermissionError):
+                evaluate_audit_event(ctx_os_open)
+
+            ctx_rename_dest = AuditEventContext(
+                event="os.rename",
+                args=(str(allowed / "src.txt"), str(outside / "dst.txt")),
+                allowed_prefix=str(allowed),
+                allowed_targets=frozenset(),
+            )
+            with self.assertRaises(PermissionError):
+                evaluate_audit_event(ctx_rename_dest)
+
     def test_ast_verifier_rejects_banned_calls_and_deep_nesting(self) -> None:
         safe = verify_python_source("def add(a: int, b: int) -> int:\n    return a + b\n")
         self.assertTrue(safe.passed)
 
         unsafe_eval = verify_python_source("result = eval('1 + 1')\n")
         self.assertFalse(unsafe_eval.passed)
+
+        unsafe_getattr = verify_python_source("import builtins\nx = getattr(builtins, 'eval')\n")
+        self.assertFalse(unsafe_getattr.passed)
 
         deep_code = (
             "def f(x: int) -> int:\n"

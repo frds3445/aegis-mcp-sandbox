@@ -8,7 +8,8 @@ leaving only read-only Python runtime libraries and explicit state directories.
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import List, Tuple
+import re
+from typing import FrozenSet, List, Tuple
 
 DEFAULT_BWRAP_BINARY = "/usr/bin/bwrap"
 DEFAULT_SYSTEM_RO_MOUNTS: Tuple[str, ...] = (
@@ -18,6 +19,23 @@ DEFAULT_SYSTEM_RO_MOUNTS: Tuple[str, ...] = (
     "/etc/ssl",
     "/etc/ca-certificates",
 )
+
+# Linker and interpreter bootstrap variables allow preloading shared objects or startup hooks,
+# which would defeat read-only workspace containment even under --clearenv.
+FORBIDDEN_ENV_KEYS: FrozenSet[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONINSPECT",
+        "PATH",
+        "HOME",
+    }
+)
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass(frozen=True)
@@ -111,6 +129,27 @@ def _append_workspace_mounts(cmd: List[str], policy: SandboxPolicy) -> None:
     )
 
 
+def _validate_extra_env_pair(key: str, value: str) -> None:
+    """Reject linker/bootstrap environment overrides and invalid variable names."""
+    if not _ENV_KEY_RE.match(key):
+        raise ValueError(f"Invalid environment variable name: {key!r}")
+    if key.upper() in FORBIDDEN_ENV_KEYS:
+        raise ValueError(f"Forbidden sandbox environment override: {key}")
+    if "\x00" in value:
+        raise ValueError(f"Null byte rejected in environment value for {key}")
+
+
+def _validate_entrypoint(entrypoint: str) -> None:
+    """Prevent option injection or null-byte truncation on the Python target script."""
+    clean = entrypoint.strip()
+    if not clean:
+        raise ValueError(f"Unsafe empty sandbox entrypoint: {entrypoint!r}")
+    if clean.startswith("-"):
+        raise ValueError(f"Unsafe sandbox entrypoint flag: {entrypoint!r}")
+    if "\x00" in clean:
+        raise ValueError("Null byte rejected in sandbox entrypoint")
+
+
 def _append_clean_env(cmd: List[str], policy: SandboxPolicy) -> None:
     """Wipe host environment secrets via --clearenv before injecting allowlisted vars."""
     cmd.extend(
@@ -131,11 +170,13 @@ def _append_clean_env(cmd: List[str], policy: SandboxPolicy) -> None:
         ]
     )
     for key, value in policy.extra_env:
+        _validate_extra_env_pair(key, value)
         cmd.extend(["--setenv", key, value])
 
 
 def build_bwrap_args(policy: SandboxPolicy) -> List[str]:
     """Assemble the complete Bubblewrap CLI argument vector for safe subprocess launch."""
+    _validate_entrypoint(policy.entrypoint)
     cmd: List[str] = []
     _append_namespace_flags(cmd, policy)
     _append_system_mounts(cmd, policy)
